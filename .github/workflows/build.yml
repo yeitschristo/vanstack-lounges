@@ -119,12 +119,16 @@ jobs:
       - name: Build (full log kept private)
         env:
           VANSTACK_SPOTIFY_CLIENT_ID: ${{ secrets.VANSTACK_SPOTIFY_CLIENT_ID }}
+          GH_TOKEN: ${{ github.token }}
+          LOG_NAME: build-log-${{ runner.os }}-${{ runner.arch }}.txt
         run: |
           log="$RUNNER_TEMP/build.log"
           if scripts/build > "$log" 2>&1; then
             echo "Build finished."
           else
-            echo "::error::The build failed. Only error headlines are shown; rebuild locally for the details."
+            echo "::error::The build failed. The full log is attached to the hidden build draft as $LOG_NAME."
+            cp "$log" "$RUNNER_TEMP/$LOG_NAME"
+            gh release upload "build-$TAG" "$RUNNER_TEMP/$LOG_NAME" -R "$GITHUB_REPOSITORY" --clobber >/dev/null || true
             grep -E '^(error(\[E[0-9]+\])?:|warning: build failed| *--> )|(^|[^a-z])(failed|Error:)' "$log" | grep -vE '^ *[0-9]* *\|' | cut -c1-200 | head -40 || true
             exit 1
           fi
