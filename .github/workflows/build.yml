@@ -121,6 +121,7 @@ jobs:
           VANSTACK_SPOTIFY_CLIENT_ID: ${{ secrets.VANSTACK_SPOTIFY_CLIENT_ID }}
           GH_TOKEN: ${{ github.token }}
           LOG_NAME: build-log-${{ runner.os }}-${{ runner.arch }}.txt
+          TAURI_CLI_VERBOSITY: "1"
         run: |
           log="$RUNNER_TEMP/build.log"
           if scripts/build > "$log" 2>&1; then
