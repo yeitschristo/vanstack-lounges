@@ -72,8 +72,7 @@ jobs:
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Not a release tag"; exit 1; }
           key="$HOME/.vanstack-deploy-key"
           hosts="$HOME/.vanstack-known-hosts"
-          umask 077
-          printf '%s\n' "$DEPLOY_KEY" > "$key"
+          (umask 077; printf '%s\n' "$DEPLOY_KEY" > "$key")
           echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$hosts"
           export GIT_SSH_COMMAND="ssh -i '$key' -o IdentitiesOnly=yes -o UserKnownHostsFile='$hosts' -o StrictHostKeyChecking=yes"
           status=0
@@ -121,13 +120,15 @@ jobs:
           VANSTACK_SPOTIFY_CLIENT_ID: ${{ secrets.VANSTACK_SPOTIFY_CLIENT_ID }}
           GH_TOKEN: ${{ github.token }}
           LOG_NAME: build-log-${{ runner.os }}-${{ runner.arch }}.txt
-          TAURI_CLI_VERBOSITY: "1"
         run: |
           log="$RUNNER_TEMP/build.log"
           if scripts/build > "$log" 2>&1; then
             echo "Build finished."
           else
             echo "::error::The build failed. The full log is attached to the hidden build draft as $LOG_NAME."
+            if [ "$RUNNER_OS" = Linux ] && [ -f src-tauri/target/cef-bundle.json ]; then
+              (cd src-tauri && cargo tauri bundle -vv --bundles appimage --config target/cef-bundle.json) >> "$log" 2>&1 || true
+            fi
             cp "$log" "$RUNNER_TEMP/$LOG_NAME"
             gh release upload "build-$TAG" "$RUNNER_TEMP/$LOG_NAME" -R "$GITHUB_REPOSITORY" --clobber >/dev/null || true
             grep -E '^(error(\[E[0-9]+\])?:|warning: build failed| *--> )|(^|[^a-z])(failed|Error:)' "$log" | grep -vE '^ *[0-9]* *\|' | cut -c1-200 | head -40 || true
