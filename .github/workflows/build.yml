@@ -1,0 +1,179 @@
+name: Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Codebase tag to build, e.g. v0.3.3"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: build-${{ inputs.tag }}
+  cancel-in-progress: true
+
+env:
+  TAG: ${{ inputs.tag }}
+
+jobs:
+  prepare:
+    name: Build draft
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check the tag
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Not a release tag"; exit 1; }
+
+      - name: Create the hidden draft that holds the unsigned installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "build-$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "build-$TAG" -R "$GITHUB_REPOSITORY" --draft \
+              --title "Build $TAG (unsigned, do not publish)" \
+              --notes "Unsigned installers built by CI. Never publish this draft: scripts/complete-release signs them, drafts the real release and deletes this one."
+
+  build:
+    name: ${{ matrix.name }}
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            runner: ubuntu-24.04
+          - name: Linux ARM64
+            runner: ubuntu-24.04-arm
+          - name: Windows x64
+            runner: windows-2022
+          - name: Windows ARM64
+            runner: windows-11-arm
+    env:
+      APPIMAGE_EXTRACT_AND_RUN: "1"
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch the private codebase (read-only deploy key)
+        env:
+          DEPLOY_KEY: ${{ secrets.CODEBASE_DEPLOY_KEY }}
+        run: |
+          [ -n "$DEPLOY_KEY" ] || { echo "::error::The CODEBASE_DEPLOY_KEY secret is not set"; exit 1; }
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Not a release tag"; exit 1; }
+          key="$HOME/.vanstack-deploy-key"
+          hosts="$HOME/.vanstack-known-hosts"
+          umask 077
+          printf '%s\n' "$DEPLOY_KEY" > "$key"
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$hosts"
+          export GIT_SSH_COMMAND="ssh -i '$key' -o IdentitiesOnly=yes -o UserKnownHostsFile='$hosts' -o StrictHostKeyChecking=yes"
+          status=0
+          git clone -q --depth 1 --branch "$TAG" git@github.com:yeitschristo/vanstack-lounges-codebase.git repo-src || status=$?
+          rm -f "$key" "$hosts"
+          [ "$status" = 0 ] || { echo "::error::Could not fetch $TAG from the codebase"; exit 1; }
+          git -C repo-src remote remove origin
+          shopt -s dotglob
+          mv repo-src/* .
+          rmdir repo-src
+          version="$(grep -m1 '^version' src-tauri/Cargo.toml | sed -E 's/.*"(.*)".*/\1/')"
+          [ "v$version" = "$TAG" ] || { echo "::error::$TAG does not match the version in Cargo.toml"; exit 1; }
+
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            build-essential cmake ninja-build pkg-config file patchelf binutils \
+            libgtk-4-dev libayatana-appindicator3-dev libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev libwayland-dev \
+            libsecret-1-dev libdbus-1-dev libssl-dev libxdo-dev libnss3 libasound2t64 \
+            rpm flatpak ostree desktop-file-utils appstream
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub \
+            "$(sed -n 's/^runtime=//p' packaging/flatpak/runtime)//$(sed -n 's/^branch=//p' packaging/flatpak/runtime)"
+          flatpak install --user -y --noninteractive --no-deps flathub "$(sed -n 's/^zypak=//p' packaging/flatpak/runtime)"
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Tauri CLI
+        run: cargo install tauri-cli --version 2.12.2 --locked --quiet
+
+      - name: FFmpeg for Windows
+        if: runner.os == 'Windows'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VANSTACK_CODEBASE_REPO: ${{ github.repository }}
+        run: scripts/fetch-ffmpeg ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+
+      - name: Build (full log kept private)
+        env:
+          VANSTACK_SPOTIFY_CLIENT_ID: ${{ secrets.VANSTACK_SPOTIFY_CLIENT_ID }}
+        run: |
+          log="$RUNNER_TEMP/build.log"
+          if scripts/build > "$log" 2>&1; then
+            echo "Build finished."
+          else
+            echo "::error::The build failed. Only error headlines are shown; rebuild locally for the details."
+            grep -E '^(error(\[E[0-9]+\])?:|warning: build failed| *--> )|(^|[^a-z])(failed|Error:)' "$log" | grep -vE '^ *[0-9]* *\|' | cut -c1-200 | head -40 || true
+            exit 1
+          fi
+
+      - name: Collect
+        run: |
+          mkdir -p dist
+          find src-tauri/target/release/bundle \( -name '*.AppImage' -o -name '*setup*.exe' -o -name '*.deb' -o -name '*.rpm' \
+            -o -name '*.pkg.tar.zst' -o -name '*.flatpak' -o -name '*.tar.gz' \) -type f -exec cp {} dist/ \;
+          ls -lh dist
+          [ -n "$(ls dist)" ]
+
+      - name: Check the AppImage starts on a plain system
+        if: runner.os == 'Linux'
+        run: |
+          image="$(ls dist/*.AppImage)"
+          chmod +x "$image"
+          "$image" --appimage-extract >/dev/null
+          export LD_LIBRARY_PATH="$PWD/squashfs-root/usr/lib"
+          missing="$(find squashfs-root/usr/bin squashfs-root/usr/lib -maxdepth 1 -type f \( -name '*.so*' -o -path '*/usr/bin/*' \) -exec ldd {} \; 2>/dev/null | grep 'not found' | sort -u || true)"
+          rm -rf squashfs-root
+          if [ -n "$missing" ]; then echo "$missing"; exit 1; fi
+
+      - name: Check the Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          for kind in deb rpm flatpak tar.gz; do ls dist/*."$kind" >/dev/null || { echo "::error::No .$kind was built"; exit 1; }; done
+          sudo apt-get install -y -q ./dist/*.deb >/dev/null
+          missing="$(ldd /usr/lib/vanstack-lounges/bin/vanstack-lounges /usr/lib/vanstack-lounges/lib/libcef.so | grep 'not found' | sort -u || true)"
+          if [ -n "$missing" ]; then echo "::error::The .deb's dependencies leave libraries missing"; echo "$missing"; exit 1; fi
+          desktop-file-validate /usr/share/applications/app.vanstack.client.desktop
+          appstreamcli validate --no-net /usr/share/metainfo/app.vanstack.client.metainfo.xml
+          docker run --rm -v "$PWD/dist:/dist:ro" fedora:latest sh -c '
+            dnf install -y /dist/*.rpm >/dev/null &&
+            ! ldd /usr/lib/vanstack-lounges/bin/vanstack-lounges /usr/lib/vanstack-lounges/lib/libcef.so | grep "not found"'
+          flatpak install --user -y --noninteractive dist/*.flatpak >/dev/null
+          flatpak info --user --show-permissions app.vanstack.client
+
+      - name: Pacman package
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: |
+          docker run --rm -v "$PWD:/src" archlinux:latest sh -c '
+            pacman -Syu --noconfirm --needed base-devel >/dev/null &&
+            useradd -m builder && install -d -o builder /out &&
+            su builder -c "cd /src && OUT=/out scripts/package-linux pacman" >/dev/null 2>&1 &&
+            cp /out/*.pkg.tar.zst /src/dist/'
+          ls -lh dist/*.pkg.tar.zst
+
+      - name: Save the installers on the hidden build draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "build-$TAG" dist/* -R "$GITHUB_REPOSITORY" --clobber
