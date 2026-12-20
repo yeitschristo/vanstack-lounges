@@ -64,7 +64,7 @@ jobs:
       APPIMAGE_EXTRACT_AND_RUN: "1"
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: "0"
-      SIGN: ${{ matrix.sign && 'true' || 'false' }}
+      WINDOWS_SIGN: ${{ matrix.sign && 'true' || 'false' }}
     defaults:
       run:
         shell: bash
@@ -121,20 +121,20 @@ jobs:
         run: scripts/fetch-ffmpeg ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
 
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
-        if: env.SIGN == 'true'
+        if: env.WINDOWS_SIGN == 'true'
         with:
           dotnet-version: 8.0.x
           architecture: x64
 
       - uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2.3.1
-        if: env.SIGN == 'true'
+        if: env.WINDOWS_SIGN == 'true'
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Signing tools
-        if: env.SIGN == 'true'
+        if: env.WINDOWS_SIGN == 'true'
         shell: pwsh
         run: >
           ./scripts/windows-signing-setup.ps1
@@ -147,6 +147,8 @@ jobs:
           VANSTACK_SPOTIFY_CLIENT_ID: ${{ secrets.VANSTACK_SPOTIFY_CLIENT_ID }}
           GH_TOKEN: ${{ github.token }}
           LOG_NAME: build-log-${{ runner.os }}-${{ runner.arch }}.txt
+          AZURE_CLIENT_ID: ${{ matrix.sign && secrets.AZURE_CLIENT_ID || '' }}
+          AZURE_TENANT_ID: ${{ matrix.sign && secrets.AZURE_TENANT_ID || '' }}
         run: |
           log="$RUNNER_TEMP/build.log"
           if scripts/build > "$log" 2>&1; then
@@ -163,7 +165,7 @@ jobs:
           fi
 
       - name: Check the Windows signatures
-        if: env.SIGN == 'true'
+        if: env.WINDOWS_SIGN == 'true'
         shell: pwsh
         run: |
           $files = @(Get-ChildItem src-tauri/target/release/bundle/nsis/*setup*.exe) + @(Get-Item src-tauri/target/release/app.exe)
