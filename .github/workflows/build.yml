@@ -168,7 +168,7 @@ jobs:
         if: env.WINDOWS_SIGN == 'true'
         shell: pwsh
         run: |
-          $files = @(Get-ChildItem src-tauri/target/release/bundle/nsis/*setup*.exe) + @(Get-Item src-tauri/target/release/app.exe)
+          $files = Get-ChildItem src-tauri/target/release/bundle/nsis/*setup*.exe
           foreach ($f in $files) {
             $sig = Get-AuthenticodeSignature $f.FullName
             "{0}: {1} ({2})" -f $f.Name, $sig.Status, $sig.SignerCertificate.Subject
